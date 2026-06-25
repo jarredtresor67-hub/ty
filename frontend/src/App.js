@@ -1,55 +1,59 @@
-import { useEffect } from "react";
+import React, { useEffect, useState } from "react";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { AuthProvider, useAuth } from "@/lib/auth";
+import { Toaster } from "sonner";
 import "@/App.css";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
-import axios from "axios";
-import { HOME } from "@/constants/testIds";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
-const API = `${BACKEND_URL}/api`;
+import Home from "@/pages/Home";
+import Auth from "@/pages/Auth";
+import Diagnostic from "@/pages/Diagnostic";
+import Modules from "@/pages/Modules";
+import ModuleDetail from "@/pages/ModuleDetail";
+import Exercise from "@/pages/Exercise";
+import Tests from "@/pages/Tests";
+import TestDetail from "@/pages/TestDetail";
+import TestSession from "@/pages/TestSession";
+import Pricing from "@/pages/Pricing";
+import Dashboard from "@/pages/Dashboard";
+import Admin from "@/pages/Admin";
 
-const Home = () => {
-  const helloWorldApi = async () => {
-    try {
-      const response = await axios.get(`${API}/`);
-      console.log(response.data.message);
-    } catch (e) {
-      console.error(e, `errored out requesting / api`);
-    }
-  };
+function ScrollTop() {
+  const { pathname } = useLocation();
+  useEffect(() => { window.scrollTo(0, 0); }, [pathname]);
+  return null;
+}
 
-  useEffect(() => {
-    helloWorldApi();
-  }, []);
-
-  return (
-    <div>
-      <header className="App-header">
-        <a
-          data-testid={HOME.emergentLink}
-          className="App-link"
-          href="https://emergent.sh"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <img src="https://avatars.githubusercontent.com/in/1201222?s=120&u=2686cf91179bbafbc7a71bfbc43004cf9ae1acea&v=4" />
-        </a>
-        <p className="mt-5">Building something incredible ~!</p>
-      </header>
-    </div>
-  );
-};
+function Protected({ children, adminOnly = false }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="min-h-screen flex items-center justify-center text-stone-500">Chargement…</div>;
+  if (!user) return <Navigate to="/connexion" replace />;
+  if (adminOnly && user.role !== "admin") return <Navigate to="/espace" replace />;
+  return children;
+}
 
 function App() {
   return (
-    <div className="App">
+    <AuthProvider>
       <BrowserRouter>
+        <ScrollTop />
+        <Toaster position="top-right" richColors />
         <Routes>
-          <Route path="/" element={<Home />}>
-            <Route index element={<Home />} />
-          </Route>
+          <Route path="/" element={<Home />} />
+          <Route path="/connexion" element={<Auth />} />
+          <Route path="/diagnostic" element={<Diagnostic />} />
+          <Route path="/modules" element={<Modules />} />
+          <Route path="/modules/:id" element={<Protected><ModuleDetail /></Protected>} />
+          <Route path="/exercices/:id" element={<Protected><Exercise /></Protected>} />
+          <Route path="/tests" element={<Tests />} />
+          <Route path="/tests/:id" element={<TestDetail />} />
+          <Route path="/tests/session/:sessionId" element={<Protected><TestSession /></Protected>} />
+          <Route path="/tarifs" element={<Pricing />} />
+          <Route path="/espace" element={<Protected><Dashboard /></Protected>} />
+          <Route path="/admin" element={<Protected adminOnly><Admin /></Protected>} />
+          <Route path="*" element={<Navigate to="/" />} />
         </Routes>
       </BrowserRouter>
-    </div>
+    </AuthProvider>
   );
 }
 

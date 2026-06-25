@@ -1,89 +1,1049 @@
-from fastapi import FastAPI, APIRouter
+"""ELLIA Backend — FastAPI server.
+
+Provides authentication (WhatsApp OTP — mocked), diagnostic flow, learning modules,
+exercises with AI feedback (Claude Sonnet 4.5), grandeur-nature tests, payments
+(mocked mobile money), user dashboard, and admin management.
+"""
+
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
+import asyncio
+import random
+import uuid
+import json
+import re
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timedelta, timezone
+import jwt
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
+JWT_SECRET = os.environ["JWT_SECRET"]
+JWT_ALG = "HS256"
+JWT_EXP_DAYS = 30
+EMERGENT_LLM_KEY = os.environ.get("EMERGENT_LLM_KEY", "")
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+app = FastAPI(title="ELLIA API")
+api = APIRouter(prefix="/api")
+security = HTTPBearer(auto_error=False)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s - %(message)s")
+log = logging.getLogger("ellia")
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# ---------- Helpers ----------
+def now_utc():
+    return datetime.now(timezone.utc)
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+def iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def make_token(user_id: str, role: str) -> str:
+    payload = {
+        "sub": user_id,
+        "role": role,
+        "exp": now_utc() + timedelta(days=JWT_EXP_DAYS),
+        "iat": now_utc(),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
+
+
+async def get_current_user(creds: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Dict[str, Any]:
+    if not creds:
+        raise HTTPException(401, "Non authentifié")
+    try:
+        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALG])
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Token invalide")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0})
+    if not user:
+        raise HTTPException(401, "Utilisateur introuvable")
+    return user
+
+
+async def require_admin(user: Dict = Depends(get_current_user)) -> Dict:
+    if user.get("role") != "admin":
+        raise HTTPException(403, "Accès admin requis")
+    return user
+
+
+# ---------- Models ----------
+class OTPRequest(BaseModel):
+    phone_whatsapp: str
+    name: Optional[str] = None
+
+
+class OTPVerify(BaseModel):
+    phone_whatsapp: str
+    code: str
+
+
+class DiagnosticAnswers(BaseModel):
+    answers: List[Dict[str, Any]]  # [{question_id, value}]
+
+
+class ExerciseSubmit(BaseModel):
+    transcript: str = ""
+    duration_sec: float = 0
+    has_recording: bool = False
+    recording_mime: Optional[str] = None
+    self_notes: Optional[str] = None
+
+
+class TestStart(BaseModel):
+    test_id: str
+
+
+class TestSubmit(BaseModel):
+    transcript: str
+    duration_sec: float
+    has_recording: bool = False
+    recording_mime: Optional[str] = None
+
+
+class PaymentCreate(BaseModel):
+    item_type: str  # "module" | "test" | "plan"
+    item_id: str
+    method: str = "mobile_money"  # orange_money | wave | mtn
+    phone: Optional[str] = None
+
+
+class ModuleCreate(BaseModel):
+    number: int
+    title: str
+    theme: str
+    description: str
+    color: str = "#C2410C"
+    price_fcfa: int = 20000
+
+
+class ExerciseCreate(BaseModel):
+    module_id: str
+    day: int
+    title: str
+    objective: str
+    warmup: str
+    prompt: str
+    duration_min: int = 25
+    difficulty: int = 1
+
+
+class TestCRUD(BaseModel):
+    type: str
+    title: str
+    description: str
+    price_fcfa: int
+    duration_min: int = 15
+
+
+class PriceUpdate(BaseModel):
+    price_fcfa: int
+
+
+# ---------- Auth (WhatsApp OTP - mocked) ----------
+@api.post("/auth/whatsapp/send-otp")
+async def send_otp(req: OTPRequest):
+    phone = req.phone_whatsapp.strip()
+    if not phone or len(phone) < 6:
+        raise HTTPException(400, "Numéro invalide")
+    code = f"{random.randint(0, 999999):06d}"
+    expires = now_utc() + timedelta(minutes=10)
+    await db.otp_codes.update_one(
+        {"phone_whatsapp": phone},
+        {"$set": {"phone_whatsapp": phone, "code": code, "expires_at": iso(expires), "name": req.name or ""}},
+        upsert=True,
+    )
+    # MOCKED: in production, send via WhatsApp Business API. For demo, return the code.
+    log.info(f"OTP for {phone}: {code}")
+    return {"sent": True, "demo_code": code, "message": "Code envoyé sur WhatsApp (mode démo : le code est affiché)"}
+
+
+@api.post("/auth/whatsapp/verify")
+async def verify_otp(req: OTPVerify):
+    phone = req.phone_whatsapp.strip()
+    rec = await db.otp_codes.find_one({"phone_whatsapp": phone}, {"_id": 0})
+    if not rec:
+        raise HTTPException(400, "Aucun code envoyé pour ce numéro")
+    if datetime.fromisoformat(rec["expires_at"]) < now_utc():
+        raise HTTPException(400, "Code expiré")
+    if rec["code"] != req.code.strip():
+        raise HTTPException(400, "Code incorrect")
+    user = await db.users.find_one({"phone_whatsapp": phone}, {"_id": 0})
+    if not user:
+        user = {
+            "id": new_id(),
+            "phone_whatsapp": phone,
+            "name": rec.get("name") or f"Utilisateur {phone[-4:]}",
+            "role": "user",
+            "profile": None,
+            "diagnostic_done": False,
+            "recommended_module_id": None,
+            "purchased_modules": [],
+            "purchased_tests": [],
+            "created_at": iso(now_utc()),
+        }
+        await db.users.insert_one(user.copy())
+    await db.otp_codes.delete_one({"phone_whatsapp": phone})
+    token = make_token(user["id"], user["role"])
+    user.pop("_id", None)
+    return {"token": token, "user": user}
+
+
+@api.get("/auth/me")
+async def me(user=Depends(get_current_user)):
+    user.pop("_id", None)
+    return user
+
+
+# ---------- Diagnostic ----------
+DIAGNOSTIC_QUESTIONS = [
+    {"id": "q1", "label": "Quelle est votre situation professionnelle ?", "type": "single",
+     "options": ["Étudiant·e", "Jeune diplômé·e", "En recherche d'emploi", "Entrepreneur·e", "Salarié·e / Manager"]},
+    {"id": "q2", "label": "À quelle fréquence prenez-vous la parole en public ?", "type": "single",
+     "options": ["Jamais", "Quelques fois par an", "Mensuellement", "Hebdomadairement", "Quotidiennement"]},
+    {"id": "q3", "label": "Quel est votre principal blocage ?", "type": "single",
+     "options": ["Le stress / le trac", "Articulation / diction", "Manque de structure dans mon discours", "Vocabulaire limité", "Présence corporelle / regard"]},
+    {"id": "q4", "label": "Comment évalueriez-vous votre niveau actuel ?", "type": "scale",
+     "min": 1, "max": 10},
+    {"id": "q5", "label": "Quel est votre objectif principal ?", "type": "single",
+     "options": ["Réussir un entretien", "Préparer une soutenance", "Pitcher un projet / une startup", "Animer des réunions", "Progresser globalement"]},
+    {"id": "q6", "label": "Échéance pour atteindre cet objectif ?", "type": "single",
+     "options": ["Moins de 2 semaines", "1 mois", "2 à 3 mois", "Pas d'échéance précise"]},
+    {"id": "q7", "label": "Pendant un exposé, j'utilise souvent des 'euh', 'donc', 'voilà'.", "type": "scale",
+     "min": 1, "max": 5},
+    {"id": "q8", "label": "Je sais structurer un discours en introduction / développement / conclusion.", "type": "scale",
+     "min": 1, "max": 5},
+]
+
+
+def compute_profile(answers: List[Dict]) -> Dict:
+    a = {x["question_id"]: x["value"] for x in answers}
+    level_self = int(a.get("q4", 5))
+    fillers = int(a.get("q7", 3))
+    structure = int(a.get("q8", 3))
+    score = (level_self * 10) - (fillers * 4) + (structure * 6)
+    score = max(10, min(100, score + 20))
+    if score < 40:
+        level, label = "Débutant", "Vous démarrez votre parcours. Beaucoup à construire, mais d'énormes progrès en perspective."
+    elif score < 70:
+        level, label = "Intermédiaire", "Vous avez les bases. Il faut consolider et structurer."
+    else:
+        level, label = "Avancé", "Vous maîtrisez les fondamentaux. Place au raffinement et à l'impact."
+    blocker = a.get("q3", "")
+    blocker_to_module = {
+        "Articulation / diction": 1,
+        "Le stress / le trac": 8,
+        "Manque de structure dans mon discours": 4,
+        "Vocabulaire limité": 5,
+        "Présence corporelle / regard": 7,
+    }
+    rec_num = blocker_to_module.get(blocker, 4)
+    return {"level": level, "score": score, "label": label, "primary_blocker": blocker, "recommended_module_number": rec_num}
+
+
+@api.get("/diagnostic/questions")
+async def diagnostic_questions():
+    return {"questions": DIAGNOSTIC_QUESTIONS}
+
+
+@api.post("/diagnostic/submit")
+async def submit_diagnostic(data: DiagnosticAnswers, user=Depends(get_current_user)):
+    profile = compute_profile(data.answers)
+    rec_mod = await db.modules.find_one({"number": profile["recommended_module_number"]}, {"_id": 0})
+    rec_id = rec_mod["id"] if rec_mod else None
+    rec = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "answers": data.answers,
+        "profile": profile,
+        "recommended_module_id": rec_id,
+        "created_at": iso(now_utc()),
+    }
+    await db.diagnostics.insert_one(rec.copy())
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {"profile": profile, "diagnostic_done": True, "recommended_module_id": rec_id}},
+    )
+    rec.pop("_id", None)
+    return {"profile": profile, "recommended_module": rec_mod}
+
+
+# ---------- Modules & Exercises ----------
+@api.get("/modules")
+async def list_modules():
+    mods = await db.modules.find({}, {"_id": 0}).sort("number", 1).to_list(100)
+    return {"modules": mods}
+
+
+@api.get("/modules/{module_id}")
+async def get_module(module_id: str, user=Depends(get_current_user)):
+    mod = await db.modules.find_one({"id": module_id}, {"_id": 0})
+    if not mod:
+        raise HTTPException(404, "Module introuvable")
+    exos = await db.exercises.find({"module_id": module_id}, {"_id": 0}).sort("day", 1).to_list(100)
+    # progress
+    submissions = await db.exercise_submissions.find(
+        {"user_id": user["id"], "module_id": module_id}, {"_id": 0}
+    ).to_list(200)
+    done_days = {s["day"] for s in submissions}
+    mod["exercises"] = exos
+    mod["progress"] = {
+        "completed_days": sorted(done_days),
+        "current_day": (max(done_days) + 1) if done_days else 1,
+        "total_days": len(exos),
+        "average_score": round(sum(s.get("score", 0) for s in submissions) / max(1, len(submissions)), 1),
+    }
+    mod["purchased"] = module_id in user.get("purchased_modules", [])
+    return mod
+
+
+@api.get("/exercises/{exercise_id}")
+async def get_exercise(exercise_id: str, user=Depends(get_current_user)):
+    exo = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    if not exo:
+        raise HTTPException(404, "Exercice introuvable")
+    return exo
+
+
+async def claude_evaluate(system_prompt: str, user_prompt: str) -> str:
+    """Call Claude Sonnet 4.5 via emergentintegrations. Returns raw text."""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    chat = (
+        LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"ellia-{new_id()}", system_message=system_prompt)
+        .with_model("anthropic", "claude-sonnet-4-5-20250929")
+    )
+    msg = UserMessage(text=user_prompt)
+    res = await chat.send_message(msg)
+    if hasattr(res, "content"):
+        return res.content
+    return str(res)
+
+
+def parse_ai_json(text: str) -> Dict:
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            pass
+    return {}
+
+
+@api.post("/exercises/{exercise_id}/submit")
+async def submit_exercise(exercise_id: str, payload: ExerciseSubmit, user=Depends(get_current_user)):
+    exo = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    if not exo:
+        raise HTTPException(404, "Exercice introuvable")
+    mod = await db.modules.find_one({"id": exo["module_id"]}, {"_id": 0})
+
+    transcript = payload.transcript.strip()
+    sys = (
+        "Tu es Jana, coach IA experte en prise de parole en public (français, marché Afrique francophone). "
+        "Tu évalues un exercice d'entraînement court. Sois bienveillante mais exigeante. "
+        "Réponds STRICTEMENT en JSON valide avec les clés: "
+        "score (entier 0-100), strengths (liste 2-3 phrases), weaknesses (liste 2-3 phrases), "
+        "recommendations (liste 2-3 actions concrètes), filler_words_detected (entier), "
+        "summary (1 phrase). Pas de texte hors JSON."
+    )
+    fillers_count = len(re.findall(r"\b(euh|hum|donc|voilà|du coup|ben)\b", transcript.lower()))
+    user_prompt = (
+        f"MODULE : {mod['title']} (thème : {mod['theme']})\n"
+        f"JOUR : {exo['day']} — {exo['title']}\n"
+        f"CONSIGNE : {exo['prompt']}\n"
+        f"DURÉE ENREGISTRÉE : {payload.duration_sec:.1f} secondes\n"
+        f"DURÉE ATTENDUE : ~{exo.get('duration_min', 25)*60//5} secondes pour la prise de parole\n\n"
+        f"TRANSCRIPTION DE L'UTILISATEUR :\n\"\"\"\n{transcript or '(pas de transcription fournie)'}\n\"\"\"\n\n"
+        f"Évalue cet exercice. Si la transcription est vide ou trop courte (<10 mots), donne un score bas (15-30) "
+        f"et indique qu'il faut refaire l'exercice avec une vraie prise de parole."
+    )
+
+    ai_text = ""
+    feedback = {}
+    if EMERGENT_LLM_KEY and transcript:
+        try:
+            ai_text = await asyncio.wait_for(claude_evaluate(sys, user_prompt), timeout=45)
+            feedback = parse_ai_json(ai_text)
+        except Exception as e:
+            log.warning(f"Claude error: {e}")
+    if not feedback:
+        words = len(transcript.split())
+        base = min(85, max(20, words * 2))
+        feedback = {
+            "score": base,
+            "strengths": ["Vous avez tenté l'exercice — c'est le premier pas." if words > 5 else "Engagement initial."],
+            "weaknesses": ["Pas d'analyse IA disponible — réessayez avec une transcription plus complète."],
+            "recommendations": ["Réenregistrer en parlant plus distinctement.", "Activez la transcription du navigateur."],
+            "filler_words_detected": fillers_count,
+            "summary": "Évaluation en mode dégradé (IA indisponible).",
+        }
+
+    score = int(feedback.get("score", 0))
+    sub = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "exercise_id": exercise_id,
+        "module_id": exo["module_id"],
+        "day": exo["day"],
+        "transcript": transcript,
+        "duration_sec": payload.duration_sec,
+        "has_recording": payload.has_recording,
+        "recording_mime": payload.recording_mime,
+        "ai_feedback": feedback,
+        "score": score,
+        "created_at": iso(now_utc()),
+    }
+    await db.exercise_submissions.insert_one(sub.copy())
+    sub.pop("_id", None)
+    return {"submission": sub, "feedback": feedback}
+
+
+# ---------- Tests Grandeur Nature ----------
+@api.get("/tests")
+async def list_tests():
+    tests = await db.tests.find({}, {"_id": 0}).to_list(100)
+    return {"tests": tests}
+
+
+@api.get("/tests/{test_id}")
+async def get_test(test_id: str):
+    t = await db.tests.find_one({"id": test_id}, {"_id": 0})
+    if not t:
+        raise HTTPException(404, "Test introuvable")
+    return t
+
+
+@api.post("/tests/{test_id}/start")
+async def start_test(test_id: str, user=Depends(get_current_user)):
+    t = await db.tests.find_one({"id": test_id}, {"_id": 0})
+    if not t:
+        raise HTTPException(404, "Test introuvable")
+    if test_id not in user.get("purchased_tests", []):
+        raise HTTPException(402, "Veuillez régler ce test avant de le démarrer")
+
+    sys = (
+        "Tu es Jana, examinatrice IA d'un test 'grandeur nature' (simulation d'évaluation pro en français). "
+        f"Type de test : {t['type']}. Tu poses 3 questions de mise en situation, professionnelles, "
+        "qui correspondent au type. Réponds strictement en JSON : {\"questions\": [\"...\", \"...\", \"...\"]}."
+    )
+    user_prompt = f"Génère 3 questions pour ce test : {t['title']}. Contexte : {t['description']}."
+    try:
+        ai_text = await asyncio.wait_for(claude_evaluate(sys, user_prompt), timeout=30) if EMERGENT_LLM_KEY else ""
+        data = parse_ai_json(ai_text)
+        questions = data.get("questions") or []
+    except Exception as e:
+        log.warning(f"Test gen error: {e}")
+        questions = []
+    if not questions or len(questions) < 3:
+        questions = {
+            "entretien": [
+                "Présentez-vous en 2 minutes et expliquez pourquoi ce poste vous intéresse.",
+                "Décrivez une situation professionnelle difficile et comment vous l'avez gérée.",
+                "Où vous voyez-vous dans 5 ans, et comment ce poste s'inscrit dans ce projet ?",
+            ],
+            "soutenance": [
+                "Présentez votre problématique de recherche et sa pertinence.",
+                "Quelle méthodologie avez-vous adoptée et pourquoi ?",
+                "Quels sont les principaux résultats et leurs limites ?",
+            ],
+            "presentation": [
+                "Présentez votre projet en 3 minutes.",
+                "Quelle est la proposition de valeur unique ?",
+                "Comment comptez-vous mesurer le succès ?",
+            ],
+            "jury": [
+                "Présentez votre parcours et votre motivation.",
+                "Pourquoi ce concours / cette opportunité ?",
+                "Quel projet professionnel défendez-vous devant ce jury ?",
+            ],
+        }.get(t["type"], ["Présentez-vous.", "Qu'est-ce qui vous motive ?", "Quel est votre prochain défi ?"])
+
+    sess = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "test_id": test_id,
+        "test_type": t["type"],
+        "test_title": t["title"],
+        "questions": questions,
+        "status": "in_progress",
+        "answers": [],
+        "created_at": iso(now_utc()),
+    }
+    await db.test_sessions.insert_one(sess.copy())
+    sess.pop("_id", None)
+    return sess
+
+
+@api.post("/tests/sessions/{session_id}/submit")
+async def submit_test_session(session_id: str, payload: Dict[str, Any], user=Depends(get_current_user)):
+    sess = await db.test_sessions.find_one({"id": session_id, "user_id": user["id"]}, {"_id": 0})
+    if not sess:
+        raise HTTPException(404, "Session introuvable")
+    answers = payload.get("answers", [])  # [{question, transcript, duration_sec}]
+    sys = (
+        "Tu es Jana, examinatrice IA experte. Tu évalues une simulation 'grandeur nature' en français. "
+        "Réponds en JSON valide avec : "
+        "global_score (0-100), grade (mention : 'Insuffisant'/'Passable'/'Bien'/'Très bien'/'Excellent'), "
+        "criteria (objet avec : clarte, structure, vocabulaire, presence, gestion_stress — chacun 0-20), "
+        "strengths (liste 3-4), improvements (liste 3-4), final_report (texte 5-8 phrases en français, professionnel)."
+    )
+    transcripts_block = "\n\n".join(
+        [f"Q{i+1}: {a.get('question','')}\nRéponse ({a.get('duration_sec',0):.0f}s):\n{a.get('transcript','')}" for i, a in enumerate(answers)]
+    )
+    user_prompt = (
+        f"Test : {sess['test_title']} (type : {sess['test_type']})\n\n"
+        f"{transcripts_block}\n\n"
+        "Évalue rigoureusement comme un jury professionnel africain francophone."
+    )
+    evaluation = {}
+    if EMERGENT_LLM_KEY and transcripts_block.strip():
+        try:
+            text = await asyncio.wait_for(claude_evaluate(sys, user_prompt), timeout=60)
+            evaluation = parse_ai_json(text)
+        except Exception as e:
+            log.warning(f"Test eval error: {e}")
+    if not evaluation:
+        total_words = sum(len(a.get("transcript", "").split()) for a in answers)
+        score = min(85, max(20, total_words))
+        evaluation = {
+            "global_score": score,
+            "grade": "Passable" if score < 60 else "Bien",
+            "criteria": {"clarte": 12, "structure": 11, "vocabulaire": 12, "presence": 10, "gestion_stress": 12},
+            "strengths": ["Engagement dans l'exercice", "Réponses fournies pour chaque question"],
+            "improvements": ["Approfondir le contenu", "Travailler la structure", "Activer l'IA pour un retour complet"],
+            "final_report": "Évaluation en mode dégradé. Réessayez avec l'IA activée pour un rapport complet.",
+        }
+    await db.test_sessions.update_one(
+        {"id": session_id},
+        {"$set": {"answers": answers, "evaluation": evaluation, "status": "completed", "completed_at": iso(now_utc())}},
+    )
+    return {"evaluation": evaluation, "session_id": session_id}
+
+
+@api.get("/tests/sessions/{session_id}")
+async def get_test_session(session_id: str, user=Depends(get_current_user)):
+    sess = await db.test_sessions.find_one({"id": session_id, "user_id": user["id"]}, {"_id": 0})
+    if not sess:
+        raise HTTPException(404, "Session introuvable")
+    return sess
+
+
+# ---------- Payments (MOCKED Mobile Money) ----------
+@api.post("/payments/checkout")
+async def checkout(payload: PaymentCreate, user=Depends(get_current_user)):
+    if payload.item_type == "module":
+        item = await db.modules.find_one({"id": payload.item_id}, {"_id": 0})
+    elif payload.item_type == "test":
+        item = await db.tests.find_one({"id": payload.item_id}, {"_id": 0})
+    elif payload.item_type == "plan":
+        item = await db.plans.find_one({"id": payload.item_id}, {"_id": 0})
+    else:
+        raise HTTPException(400, "item_type invalide")
+    if not item:
+        raise HTTPException(404, "Article introuvable")
+    amount = item.get("price_fcfa", 0)
+    payment = {
+        "id": new_id(),
+        "user_id": user["id"],
+        "item_type": payload.item_type,
+        "item_id": payload.item_id,
+        "item_title": item.get("title") or item.get("name", ""),
+        "amount_fcfa": amount,
+        "method": payload.method,
+        "phone": payload.phone,
+        "status": "success",  # MOCKED — always success in MVP
+        "mocked": True,
+        "created_at": iso(now_utc()),
+    }
+    await db.payments.insert_one(payment.copy())
+    # unlock item
+    if payload.item_type == "module":
+        await db.users.update_one({"id": user["id"]}, {"$addToSet": {"purchased_modules": payload.item_id}})
+    elif payload.item_type == "test":
+        await db.users.update_one({"id": user["id"]}, {"$addToSet": {"purchased_tests": payload.item_id}})
+    elif payload.item_type == "plan":
+        await db.users.update_one({"id": user["id"]}, {"$set": {"plan_id": payload.item_id}})
+    payment.pop("_id", None)
+    return payment
+
+
+@api.get("/payments/me")
+async def my_payments(user=Depends(get_current_user)):
+    payments = await db.payments.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(200)
+    return {"payments": payments}
+
+
+# ---------- Dashboard ----------
+@api.get("/dashboard")
+async def dashboard(user=Depends(get_current_user)):
+    user_id = user["id"]
+    submissions = await db.exercise_submissions.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    payments = await db.payments.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    test_sessions = await db.test_sessions.find({"user_id": user_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
+
+    # Current module = recommended OR first purchased
+    rec_id = user.get("recommended_module_id")
+    purchased = user.get("purchased_modules", [])
+    current_mod = None
+    if rec_id:
+        current_mod = await db.modules.find_one({"id": rec_id}, {"_id": 0})
+    elif purchased:
+        current_mod = await db.modules.find_one({"id": purchased[0]}, {"_id": 0})
+
+    progress = None
+    next_exercise = None
+    if current_mod:
+        exos = await db.exercises.find({"module_id": current_mod["id"]}, {"_id": 0}).sort("day", 1).to_list(100)
+        done_days = {s["day"] for s in submissions if s["module_id"] == current_mod["id"]}
+        current_day = (max(done_days) + 1) if done_days else 1
+        mod_subs = [s for s in submissions if s["module_id"] == current_mod["id"]]
+        avg = round(sum(s.get("score", 0) for s in mod_subs) / max(1, len(mod_subs)), 1)
+        progress = {
+            "module_id": current_mod["id"],
+            "module_title": current_mod["title"],
+            "module_theme": current_mod["theme"],
+            "completed_days": sorted(done_days),
+            "current_day": current_day,
+            "total_days": len(exos),
+            "average_score": avg,
+            "percent": round(100 * len(done_days) / max(1, len(exos))),
+        }
+        next_exercise = next((e for e in exos if e["day"] == current_day), None)
+
+    avg_global = round(sum(s.get("score", 0) for s in submissions) / max(1, len(submissions)), 1) if submissions else 0
+
+    # AI-generated recommendations (cached daily-ish)
+    recommendations = user.get("ai_recommendations") or []
+    last_reco_at = user.get("ai_recommendations_at")
+    needs_refresh = (
+        not recommendations
+        or not last_reco_at
+        or (now_utc() - datetime.fromisoformat(last_reco_at)).total_seconds() > 24 * 3600
+    )
+    if needs_refresh and submissions and EMERGENT_LLM_KEY:
+        try:
+            recent = submissions[:5]
+            sys = (
+                "Tu es Jana, coach IA. Sur la base des 5 derniers exercices d'un apprenant, "
+                "renvoie EXACTEMENT un JSON : {\"recommendations\": [\"...\", \"...\", \"...\"]} avec "
+                "3 conseils personnalisés, concrets, en français, courts (1-2 phrases chacun)."
+            )
+            up = "Exercices récents :\n" + "\n".join(
+                [f"- Jour {s['day']} ({s['module_id']}) score {s['score']}/100 — feedback : {s.get('ai_feedback', {}).get('summary', '')}" for s in recent]
+            )
+            text = await asyncio.wait_for(claude_evaluate(sys, up), timeout=30)
+            data = parse_ai_json(text)
+            recs = data.get("recommendations") or []
+            if recs:
+                recommendations = recs
+                await db.users.update_one(
+                    {"id": user_id},
+                    {"$set": {"ai_recommendations": recs, "ai_recommendations_at": iso(now_utc())}},
+                )
+        except Exception as e:
+            log.warning(f"Reco AI error: {e}")
+    if not recommendations:
+        recommendations = [
+            "Commencez par votre diagnostic pour personnaliser votre parcours.",
+            "Faites un exercice par jour, même court : la régularité bat l'intensité.",
+            "Réécoutez vos enregistrements une fois par semaine pour mesurer vos progrès.",
+        ]
+
+    user_safe = {k: v for k, v in user.items() if k != "_id"}
+    return {
+        "user": user_safe,
+        "progress": progress,
+        "next_exercise": next_exercise,
+        "average_score": avg_global,
+        "exercises_done": len(submissions),
+        "recent_submissions": submissions[:10],
+        "payments": payments[:10],
+        "test_sessions": test_sessions[:5],
+        "recommendations": recommendations,
+    }
+
+
+# ---------- Pricing ----------
+@api.get("/pricing")
+async def pricing():
+    plans = await db.plans.find({}, {"_id": 0}).sort("price_fcfa", 1).to_list(20)
+    return {"plans": plans}
+
+
+# ---------- Admin ----------
+@api.get("/admin/users")
+async def admin_users(_=Depends(require_admin)):
+    users = await db.users.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return {"users": users}
+
+
+@api.get("/admin/payments")
+async def admin_payments(_=Depends(require_admin)):
+    payments = await db.payments.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return {"payments": payments}
+
+
+@api.get("/admin/scores")
+async def admin_scores(_=Depends(require_admin)):
+    subs = await db.exercise_submissions.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    return {"submissions": subs}
+
+
+@api.post("/admin/modules")
+async def admin_create_module(m: ModuleCreate, _=Depends(require_admin)):
+    doc = m.model_dump()
+    doc["id"] = new_id()
+    doc["created_at"] = iso(now_utc())
+    await db.modules.insert_one(doc.copy())
+    doc.pop("_id", None)
+    return doc
+
+
+@api.put("/admin/modules/{module_id}")
+async def admin_update_module(module_id: str, m: ModuleCreate, _=Depends(require_admin)):
+    await db.modules.update_one({"id": module_id}, {"$set": m.model_dump()})
+    doc = await db.modules.find_one({"id": module_id}, {"_id": 0})
+    return doc
+
+
+@api.delete("/admin/modules/{module_id}")
+async def admin_delete_module(module_id: str, _=Depends(require_admin)):
+    await db.modules.delete_one({"id": module_id})
+    await db.exercises.delete_many({"module_id": module_id})
+    return {"deleted": True}
+
+
+@api.post("/admin/exercises")
+async def admin_create_exercise(e: ExerciseCreate, _=Depends(require_admin)):
+    doc = e.model_dump()
+    doc["id"] = new_id()
+    doc["created_at"] = iso(now_utc())
+    await db.exercises.insert_one(doc.copy())
+    doc.pop("_id", None)
+    return doc
+
+
+@api.put("/admin/exercises/{exercise_id}")
+async def admin_update_exercise(exercise_id: str, e: ExerciseCreate, _=Depends(require_admin)):
+    await db.exercises.update_one({"id": exercise_id}, {"$set": e.model_dump()})
+    doc = await db.exercises.find_one({"id": exercise_id}, {"_id": 0})
+    return doc
+
+
+@api.delete("/admin/exercises/{exercise_id}")
+async def admin_delete_exercise(exercise_id: str, _=Depends(require_admin)):
+    await db.exercises.delete_one({"id": exercise_id})
+    return {"deleted": True}
+
+
+@api.put("/admin/modules/{module_id}/price")
+async def admin_update_module_price(module_id: str, p: PriceUpdate, _=Depends(require_admin)):
+    await db.modules.update_one({"id": module_id}, {"$set": {"price_fcfa": p.price_fcfa}})
+    return {"updated": True}
+
+
+@api.put("/admin/tests/{test_id}/price")
+async def admin_update_test_price(test_id: str, p: PriceUpdate, _=Depends(require_admin)):
+    await db.tests.update_one({"id": test_id}, {"$set": {"price_fcfa": p.price_fcfa}})
+    return {"updated": True}
+
+
+@api.put("/admin/plans/{plan_id}/price")
+async def admin_update_plan_price(plan_id: str, p: PriceUpdate, _=Depends(require_admin)):
+    await db.plans.update_one({"id": plan_id}, {"$set": {"price_fcfa": p.price_fcfa}})
+    return {"updated": True}
+
+
+@api.post("/admin/tests")
+async def admin_create_test(t: TestCRUD, _=Depends(require_admin)):
+    doc = t.model_dump()
+    doc["id"] = new_id()
+    doc["created_at"] = iso(now_utc())
+    await db.tests.insert_one(doc.copy())
+    doc.pop("_id", None)
+    return doc
+
+
+@api.delete("/admin/tests/{test_id}")
+async def admin_delete_test(test_id: str, _=Depends(require_admin)):
+    await db.tests.delete_one({"id": test_id})
+    return {"deleted": True}
+
+
+@api.get("/admin/stats")
+async def admin_stats(_=Depends(require_admin)):
+    total_users = await db.users.count_documents({})
+    total_payments = await db.payments.count_documents({"status": "success"})
+    payments = await db.payments.find({"status": "success"}, {"_id": 0}).to_list(1000)
+    revenue = sum(p.get("amount_fcfa", 0) for p in payments)
+    total_submissions = await db.exercise_submissions.count_documents({})
+    total_tests = await db.test_sessions.count_documents({"status": "completed"})
+    return {
+        "users": total_users,
+        "payments_count": total_payments,
+        "revenue_fcfa": revenue,
+        "exercises_completed": total_submissions,
+        "tests_completed": total_tests,
+    }
+
+
+# ---------- Health ----------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"ok": True, "service": "ELLIA"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+# ---------- Seed data ----------
+MODULES_SEED = [
+    {"number": 1, "title": "Diction & Articulation", "theme": "Diction/Articulation",
+     "description": "Travail des consonnes, voyelles, virelangues et lecture expressive pour une parole nette.",
+     "color": "#C2410C", "price_fcfa": 20000},
+    {"number": 2, "title": "Respiration & Voix", "theme": "Respiration/Voix",
+     "description": "Maîtriser le souffle diaphragmatique et poser sa voix pour gagner en autorité.",
+     "color": "#064E3B", "price_fcfa": 20000},
+    {"number": 3, "title": "Rythme & Silence", "theme": "Rythme/Silence",
+     "description": "Utiliser les pauses, varier le débit, créer du suspense par le silence.",
+     "color": "#0369A1", "price_fcfa": 20000},
+    {"number": 4, "title": "Structure du Discours", "theme": "Structure du discours",
+     "description": "Construire un message clair : accroche, développement, conclusion impactante.",
+     "color": "#7C2D12", "price_fcfa": 20000},
+    {"number": 5, "title": "Vocabulaire & Clarté", "theme": "Vocabulaire/Clarté",
+     "description": "Enrichir son lexique professionnel et éliminer le jargon inutile.",
+     "color": "#9F1239", "price_fcfa": 20000},
+    {"number": 6, "title": "Intonation & Énergie", "theme": "Intonation/Énergie",
+     "description": "Donner du relief à sa voix, transmettre des émotions, capter l'audience.",
+     "color": "#854D0E", "price_fcfa": 20000},
+    {"number": 7, "title": "Présence Non-Verbale", "theme": "Présence non-verbale",
+     "description": "Posture, regard, gestuelle : occuper l'espace et imposer son leadership.",
+     "color": "#1F2937", "price_fcfa": 20000},
+    {"number": 8, "title": "Stress & Improvisation", "theme": "Stress/Improvisation",
+     "description": "Gérer le trac, répondre aux imprévus, improviser avec assurance.",
+     "color": "#4C1D95", "price_fcfa": 20000},
+]
 
-# Include the router in the main app
-app.include_router(api_router)
+EX_TEMPLATES = {
+    1: [  # Diction
+        ("Articulation : voyelles ouvertes", "Distinguer A, E, I, O, U avec énergie",
+         "Échauffement labial 30s puis exercice", "Lisez à voix haute : 'Les chaussettes de l'archiduchesse sont-elles sèches, archi-sèches ?' 3 fois, lentement puis rapidement."),
+        ("Consonnes plosives P/T/K", "Précision des plosives",
+         "Massez les mâchoires, baillez",
+         "Répétez : 'Petit pot de petit pois pousse'. Puis 'Trois tortues trottaient sur trois toits très étroits'."),
+        ("Virelangue progressif", "Augmenter la vitesse sans perdre la clarté",
+         "Vocalises ma-me-mi-mo-mu",
+         "Enregistrez-vous : 'Si six scies scient six cyprès, six cent six scies scient six cent six cyprès' à vitesse croissante."),
+    ],
+    2: [
+        ("Respiration diaphragmatique", "Activer le souffle profond",
+         "Allongez-vous mentalement, main sur le ventre",
+         "Inspirez 4s, retenez 4s, expirez 6s. Faites 10 cycles puis lisez un paragraphe d'actualité."),
+        ("Pose de voix", "Trouver son médium",
+         "Bourdonnez 'mmmm' grave puis aigu",
+         "Présentez-vous en 1 minute en gardant une voix posée et grave, sans monter dans les aigus."),
+        ("Projection vocale", "Parler fort sans crier",
+         "Respiration costale", "Imaginez parler à 10 personnes au fond d'une salle. Lisez un texte court avec projection."),
+    ],
+    3: [
+        ("Pause silence 2s", "Apprendre à se taire stratégiquement",
+         "Vocaliser doucement", "Présentez un sujet pendant 2 min en plaçant exactement 4 silences de 2 secondes."),
+        ("Variation de débit", "Alterner lent et rapide",
+         "Échauffement labial", "Racontez une anecdote en variant 3 fois le rythme : lent (passages clés), rapide (transitions)."),
+        ("Rythme tactique", "Mettre le mot juste en valeur",
+         "Respiration", "Lisez un discours et marquez d'une pause AVANT chaque mot important."),
+    ],
+    4: [
+        ("Structure A.D.C.", "Accroche / Développement / Conclusion",
+         "Recentrage", "Préparez une intervention de 2 min sur un sujet libre, avec une accroche forte, 3 arguments, une conclusion mémorable."),
+        ("Règle des 3", "Organiser ses idées par triade",
+         "Notes rapides", "Présentez votre projet avec EXACTEMENT 3 points clés, chacun illustré d'un exemple concret."),
+        ("Storytelling pro", "Raconter une histoire qui démontre une compétence",
+         "Réflexion 1min", "Racontez en 2 min une situation où vous avez surmonté un défi pro (situation/action/résultat)."),
+    ],
+    5: [
+        ("Synonymie", "Élargir son champ lexical",
+         "Vocab du jour", "Présentez un sujet en évitant les mots 'chose', 'truc', 'faire'. Utilisez 5 synonymes précis à la place."),
+        ("Concision", "Dire plus avec moins de mots",
+         "Recentrage", "Présentez un projet en 30 secondes maximum. Refaites-le en 60s, puis en 2 min, en gardant l'essentiel."),
+        ("Niveau de langue", "Adapter son registre",
+         "Vocab", "Présentez le même sujet à : un enfant de 10 ans, puis à un cadre dirigeant."),
+    ],
+    6: [
+        ("Mélodie de la phrase", "Monter / descendre / souligner",
+         "Vocalises", "Lisez une phrase avec 3 intonations différentes : neutre, enthousiaste, grave."),
+        ("Émotion contrôlée", "Transmettre sans surjouer",
+         "Échauffement", "Racontez une réussite en transmettant fierté ET humilité."),
+        ("Énergie d'ouverture", "Démarrer fort",
+         "Posture", "Faites 5 ouvertures différentes (1 phrase chacune) pour le même sujet. Choisissez la meilleure."),
+    ],
+    7: [
+        ("Regard panoramique", "Engager toute l'audience",
+         "Posture droite", "Pendant 2 min de présentation, balayez visuellement 3 zones (gauche/centre/droite) à intervalles réguliers."),
+        ("Posture d'ancrage", "Pieds plantés, épaules ouvertes",
+         "Posture", "Présentez-vous en restant immobile (pas de balancement) avec une posture d'ancrage. Mains visibles."),
+        ("Gestuelle ouverte", "Gestes qui appuient le propos",
+         "Activation", "Présentez un sujet en utilisant 5 gestes intentionnels (et pas plus). Pas de gestes parasites."),
+    ],
+    8: [
+        ("Question piège", "Réagir sous pression",
+         "Respiration", "Préparez une réponse de 60s à : 'Quelle est votre plus grande faiblesse ?'. Soyez authentique."),
+        ("Improvisation pure", "Parler 90s sur un sujet imposé",
+         "Recentrage", "Choisissez un mot au hasard (ex : 'pluie', 'autobus', 'leadership') et parlez-en 90s sans préparation."),
+        ("Gestion du blanc", "Que faire quand on perd le fil",
+         "Pause", "Présentez un sujet et provoquez volontairement un 'blanc' de 3s. Reprenez avec assurance."),
+    ],
+}
+
+
+async def seed_data():
+    if await db.modules.count_documents({}) == 0:
+        for m in MODULES_SEED:
+            doc = {**m, "id": new_id(), "created_at": iso(now_utc())}
+            await db.modules.insert_one(doc.copy())
+        log.info("Modules seeded")
+
+    # ensure exercises (28 days each)
+    modules = await db.modules.find({}, {"_id": 0}).sort("number", 1).to_list(100)
+    for mod in modules:
+        existing = await db.exercises.count_documents({"module_id": mod["id"]})
+        if existing >= 28:
+            continue
+        await db.exercises.delete_many({"module_id": mod["id"]})
+        templates = EX_TEMPLATES.get(mod["number"], EX_TEMPLATES[1])
+        for day in range(1, 29):
+            t = templates[(day - 1) % len(templates)]
+            if day == 14:
+                title = f"J14 — Mini-test {mod['title']}"
+                objective = "Évaluation intermédiaire (seuil 70/100)"
+                prompt = f"MINI-TEST : Réalisez une prise de parole de 3 min mobilisant TOUT ce que vous avez appris en {mod['theme']}. Pas de notes."
+                difficulty = 4
+                kind = "mini_test"
+            elif day == 28:
+                title = f"J28 — Évaluation finale {mod['title']}"
+                objective = "Validation finale du module (seuil 70/100)"
+                prompt = f"ÉVALUATION FINALE : Simulation grandeur nature de 5 min en {mod['theme']}. Vous devez démontrer une maîtrise complète."
+                difficulty = 5
+                kind = "final_test"
+            else:
+                base_title, base_obj, base_warm, base_prompt = t
+                title = f"Jour {day} — {base_title}"
+                objective = base_obj
+                prompt = base_prompt
+                difficulty = min(5, 1 + (day // 6))
+                kind = "exercise"
+            exo = {
+                "id": new_id(),
+                "module_id": mod["id"],
+                "module_number": mod["number"],
+                "day": day,
+                "title": title,
+                "objective": objective,
+                "warmup": t[2],
+                "prompt": prompt,
+                "duration_min": 25,
+                "difficulty": difficulty,
+                "kind": kind,
+            }
+            await db.exercises.insert_one(exo.copy())
+        log.info(f"Exercises seeded for module {mod['number']}")
+
+    if await db.tests.count_documents({}) == 0:
+        tests = [
+            {"id": new_id(), "type": "entretien", "title": "Entretien Professionnel",
+             "description": "Simulation complète d'entretien d'embauche : présentation, questions comportementales, projet pro.",
+             "price_fcfa": 20000, "duration_min": 15},
+            {"id": new_id(), "type": "soutenance", "title": "Soutenance Académique",
+             "description": "Simulation de soutenance (mémoire, thèse) avec questions de jury rigoureuses.",
+             "price_fcfa": 25000, "duration_min": 20},
+            {"id": new_id(), "type": "presentation", "title": "Présentation Orale / Pitch",
+             "description": "Pitch de projet ou de startup devant un jury IA — vente de l'idée, objections, conclusion.",
+             "price_fcfa": 20000, "duration_min": 12},
+            {"id": new_id(), "type": "jury", "title": "Simulation de Jury (concours)",
+             "description": "Préparation au grand oral, concours administratifs, oral d'admission.",
+             "price_fcfa": 30000, "duration_min": 20},
+        ]
+        for t in tests:
+            t["created_at"] = iso(now_utc())
+            await db.tests.insert_one(t.copy())
+        log.info("Tests seeded")
+
+    if await db.plans.count_documents({}) == 0:
+        plans = [
+            {"id": new_id(), "name": "Diagnostic Audio", "price_fcfa": 0, "highlight": False,
+             "features": ["Diagnostic 8 questions", "Profil personnalisé", "Recommandation IA d'un module"],
+             "cta": "Commencer", "type": "diagnostic"},
+            {"id": new_id(), "name": "Diagnostic Vidéo", "price_fcfa": 5000, "highlight": False,
+             "features": ["Tout du diagnostic Audio", "Analyse posture + regard (vidéo)", "Rapport détaillé"],
+             "cta": "Choisir", "type": "diagnostic"},
+            {"id": new_id(), "name": "1 Module (28 jours)", "price_fcfa": 20000, "highlight": True,
+             "features": ["1 module complet 28 jours", "Exercices quotidiens 25 min", "Feedback IA chaque jour", "Évaluations J14 & J28"],
+             "cta": "Recommandé", "type": "module"},
+            {"id": new_id(), "name": "Pack 2 Modules", "price_fcfa": 35000, "highlight": False,
+             "features": ["2 modules au choix", "Économie 5 000 FCFA", "Feedback IA illimité"],
+             "cta": "Choisir", "type": "pack"},
+            {"id": new_id(), "name": "Premium OKANI", "price_fcfa": 80000, "highlight": False,
+             "features": ["Parcours guidé complet", "Coaching humain à J14 et J28", "Certification OKANI", "Suivi personnalisé"],
+             "cta": "Premium", "type": "premium"},
+        ]
+        for p in plans:
+            p["created_at"] = iso(now_utc())
+            await db.plans.insert_one(p.copy())
+        log.info("Plans seeded")
+
+    # admin user
+    admin = await db.users.find_one({"phone_whatsapp": "+22500000000"}, {"_id": 0})
+    if not admin:
+        admin = {
+            "id": new_id(),
+            "phone_whatsapp": "+22500000000",
+            "name": "Admin ELLIA",
+            "role": "admin",
+            "profile": None,
+            "diagnostic_done": False,
+            "recommended_module_id": None,
+            "purchased_modules": [],
+            "purchased_tests": [],
+            "created_at": iso(now_utc()),
+        }
+        await db.users.insert_one(admin.copy())
+        log.info("Admin user seeded")
+
+
+@app.on_event("startup")
+async def on_startup():
+    await seed_data()
+
+
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
+async def shutdown():
     client.close()
