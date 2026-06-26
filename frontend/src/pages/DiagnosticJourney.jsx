@@ -209,16 +209,16 @@ export default function DiagnosticJourney() {
 function WelcomeStep({ onNext }) {
   return (
     <div className="text-center py-12">
-      <div className="inline-flex justify-center mb-6">
-        <JanaWave size={140} active />
+      <div className="inline-flex justify-center mb-2">
+        <Layla state="welcome" size={200} message="Bonjour ! Je suis Layla. Ensemble, on va situer votre voix." bubblePosition="bottom" />
       </div>
-      <p className="small-caps text-gold-600">Parcours diagnostic</p>
+      <p className="small-caps text-gold-600 mt-6">Parcours diagnostic</p>
       <h1 className="font-heading text-5xl lg:text-6xl font-semibold tracking-tighter mt-3 text-ink-900">
         Bienvenue dans le<br />
         <span className="text-shimmer-gold italic">parcours diagnostic</span>.
       </h1>
       <p className="mt-6 text-stone-600 text-lg max-w-xl mx-auto leading-relaxed">
-        En quelques minutes, Jana — votre coach IA — va situer votre niveau de prise de parole,
+        En quelques minutes, Layla — votre coach IA — va situer votre niveau de prise de parole,
         identifier votre <em>profil dominant</em> et vous recommander un programme sur mesure.
       </p>
       <div className="mt-10 grid grid-cols-3 gap-3 max-w-xl mx-auto text-left">
@@ -495,10 +495,10 @@ function Stage3({ mode, prefilterAnswers, question, setQuestion, onSubmit, onBac
 function AnalyzingStep() {
   return (
     <div className="text-center py-24">
-      <div className="inline-flex justify-center mb-8"><JanaWave size={180} active /></div>
+      <div className="inline-flex justify-center mb-8"><Layla state="reflection" size={180} /></div>
       <p className="small-caps text-gold-600">Analyse en cours</p>
       <h2 className="font-heading text-3xl lg:text-4xl font-semibold mt-3 text-ink-900">
-        Jana étudie votre prise de parole…
+        Layla étudie votre prise de parole…
       </h2>
       <div className="mt-6 max-w-md mx-auto space-y-2 text-sm text-stone-600">
         {["Transcription des 3 étapes", "Analyse de la diction", "Évaluation de la structure", "Détection des tics verbaux", "Calcul du profil dominant"].map((s, i) => (
@@ -524,11 +524,17 @@ function ProfileStep({ profile, onNext }) {
   const scores = profile.scores || {};
   return (
     <div className="py-6">
-      <p className="small-caps text-gold-600">Votre profil oratoire</p>
-      <h1 className="font-heading text-5xl lg:text-6xl font-semibold tracking-tighter mt-3 text-ink-900">
-        Vous êtes <span className="text-shimmer-gold italic">{dom.name}</span>.
-      </h1>
-      <p className="mt-6 text-stone-700 text-lg leading-relaxed max-w-2xl">{dom.description}</p>
+      <ConfettiBurst trigger duration={4000} />
+      <div className="flex flex-col md:flex-row items-center md:items-start gap-6">
+        <Layla state="recommendation" size={160} />
+        <div className="flex-1">
+          <p className="small-caps text-gold-600">Votre profil oratoire</p>
+          <h1 className="font-heading text-5xl lg:text-6xl font-semibold tracking-tighter mt-3 text-ink-900">
+            Vous êtes <span className="text-shimmer-gold italic">{dom.name}</span>.
+          </h1>
+          <p className="mt-6 text-stone-700 text-lg leading-relaxed max-w-2xl">{dom.description}</p>
+        </div>
+      </div>
 
       {profile.synthesis && (
         <Card className="mt-8 p-7 bg-ink-900 text-white border-ink-800 relative overflow-hidden">
@@ -536,7 +542,7 @@ function ProfileStep({ profile, onNext }) {
           <div className="relative">
             <div className="flex items-center gap-2 mb-3">
               <Sparkles className="w-4 h-4 text-gold-400" />
-              <p className="small-caps text-gold-400">Synthèse Jana</p>
+              <p className="small-caps text-gold-400">Synthèse Layla</p>
             </div>
             <p className="text-stone-100 leading-relaxed">{profile.synthesis}</p>
             {profile.first_action && (
@@ -873,17 +879,11 @@ function OnboardingStep({ profile, coachingChoice, onFinish }) {
   const isExpert = coachingChoice === "ai_expert";
   return (
     <div className="py-8 text-center">
-      <motion.div
-        initial={{ scale: 0.5, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        transition={{ type: "spring", stiffness: 200, damping: 20 }}
-        className="inline-flex justify-center mb-6"
-      >
-        <div className="w-20 h-20 rounded-full bg-gradient-to-br from-brand-500 to-gold-500 flex items-center justify-center shadow-gold-glow">
-          <CheckCircle2 className="w-10 h-10 text-white" />
-        </div>
-      </motion.div>
-      <p className="small-caps text-gold-600">Bienvenue à bord</p>
+      <ConfettiBurst trigger duration={4000} />
+      <div className="inline-flex justify-center mb-4">
+        <Layla state="celebration" size={200} message={isExpert ? "Bienvenue dans le parcours Premium OKANI !" : "Bienvenue dans votre parcours ELLIA !"} bubblePosition="bottom" />
+      </div>
+      <p className="small-caps text-gold-600 mt-4">Bienvenue à bord</p>
       <h2 className="font-heading text-5xl font-semibold mt-3 text-ink-900">
         Voici comment <span className="text-shimmer-gold italic">ça va se passer</span>.
       </h2>

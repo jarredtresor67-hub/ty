@@ -8,6 +8,9 @@ import { Progress } from "@/components/ui/progress";
 import { ArrowLeft, Mic, Square, Video, RotateCcw, Send, Loader2, CheckCircle2, AlertCircle, Clock } from "lucide-react";
 import { useRecorder } from "@/lib/useRecorder";
 import JanaWave from "@/components/JanaWave";
+import Layla from "@/components/Layla";
+import { ConfettiBurst, LevelUpModal, BadgeUnlockToast, XPGainFloater } from "@/components/Gamification";
+import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 
 export default function Exercise() {
@@ -55,6 +58,17 @@ export default function Exercise() {
   const submit = async () => {
     setSubmitting(true);
     try {
+      // Upload recording in background (best-effort)
+      let recordingId = null;
+      if (rec.blob) {
+        try {
+          const fd = new FormData();
+          fd.append("file", rec.blob, `exo-${id}.webm`);
+          fd.append("context", `exercise_day_${exo.day}`);
+          const up = await api.post("/recordings/upload", fd, { headers: { "Content-Type": "multipart/form-data" } });
+          recordingId = up.data.id;
+        } catch (e) { /* non-blocking */ }
+      }
       const r = await api.post(`/exercises/${id}/submit`, {
         transcript: editTranscript,
         duration_sec: rec.duration,
@@ -62,6 +76,22 @@ export default function Exercise() {
         recording_mime: rec.blob?.type,
       });
       setFeedback(r.data.feedback);
+      setXpGained(r.data.xp_gained || 0);
+      setNewBadges(r.data.new_badges || []);
+      if (r.data.level_up) {
+        // Fetch new level info for the modal
+        try {
+          const g = await api.get("/gamification/me");
+          setLevelUp(g.data.level);
+        } catch {}
+      }
+      if ((r.data.feedback?.score || 0) >= 75) {
+        setShowConfetti(true);
+      }
+      if (r.data.new_badges?.length > 0) {
+        setShownBadge(r.data.new_badges[0]);
+      }
+      await refreshUser();
       setPhase("feedback");
     } catch (err) {
       toast.error("Erreur lors de l'évaluation IA");
@@ -75,24 +105,39 @@ export default function Exercise() {
   // ========== FEEDBACK PHASE ==========
   if (phase === "feedback" && feedback) {
     const score = feedback.score || 0;
+    const laylaState = score >= 85 ? "celebration" : score >= 70 ? "success" : score >= 50 ? "encouragement" : "error";
     return (
       <div className="min-h-screen bg-stone-50 grain">
+        <ConfettiBurst trigger={showConfetti} />
+        <XPGainFloater amount={xpGained} trigger={xpGained > 0} />
+        <LevelUpModal open={!!levelUp} levelInfo={levelUp} onClose={() => setLevelUp(null)} />
+        <BadgeUnlockToast badge={shownBadge} onDone={() => setShownBadge(null)} />
         <div className="max-w-3xl mx-auto px-6 py-10">
           <Link to={-1} onClick={(e) => { e.preventDefault(); nav(-1); }} className="text-sm text-stone-500 hover:text-stone-900 inline-flex items-center gap-1" data-testid="exo-back">
             <ArrowLeft className="w-4 h-4" /> Retour
           </Link>
-          <p className="small-caps text-brand-700 mt-6">Feedback IA · Jana</p>
-          <h1 className="font-heading text-4xl lg:text-5xl font-semibold mt-2">Votre score : {score}<span className="text-stone-300 text-2xl">/100</span></h1>
-          <Card className="mt-8 p-7">
-            <p className="text-sm italic text-stone-700">"{feedback.summary}"</p>
-            <Progress value={score} className="mt-4 h-2" />
-          </Card>
+
+          <div className="mt-6 flex flex-col md:flex-row items-center gap-6">
+            <Layla state={laylaState} size={160} message={feedback.summary} bubblePosition="right" />
+            <div className="flex-1">
+              <p className="small-caps text-brand-700">Feedback IA</p>
+              <h1 className="font-heading text-4xl lg:text-5xl font-semibold mt-2">{score}<span className="text-stone-300 text-2xl">/100</span></h1>
+              {xpGained > 0 && (
+                <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-gold-100 text-gold-900 text-sm font-semibold">
+                  ✨ +{xpGained} XP
+                </div>
+              )}
+            </div>
+          </div>
+
+          <Progress value={score} className="mt-6 h-2" />
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
             <Card className="p-6">
               <p className="small-caps text-forest-700 mb-3">Points forts</p>
               <ul className="space-y-2 text-sm">
                 {(feedback.strengths || []).map((s, i) => (
-                  <li key={i} className="flex gap-2"><CheckCircle2 className="w-4 h-4 text-forest-700 shrink-0 mt-0.5" />{s}</li>
+                  <li key={i} className="flex gap-2"><CheckCircle2 className="w-4 h-4 text-gold-600 shrink-0 mt-0.5" />{s}</li>
                 ))}
               </ul>
             </Card>
@@ -105,20 +150,38 @@ export default function Exercise() {
               </ul>
             </Card>
           </div>
-          <Card className="mt-4 p-6 bg-stone-950 text-stone-50 border-stone-950">
-            <p className="small-caps text-brand-500 mb-3">Recommandations Jana</p>
+          <Card className="mt-4 p-6 bg-ink-900 text-white border-ink-800">
+            <p className="small-caps text-gold-400 mb-3">Recommandations Jana</p>
             <ul className="space-y-3 text-sm">
               {(feedback.recommendations || []).map((s, i) => (
                 <li key={i} className="flex gap-3">
-                  <span className="font-mono text-xs text-stone-500 pt-0.5">0{i + 1}</span>
-                  <span>{s}</span>
+                  <span className="font-mono text-xs text-gold-400 pt-0.5">0{i + 1}</span>
+                  <span className="text-stone-200">{s}</span>
                 </li>
               ))}
             </ul>
-            <div className="mt-4 pt-4 border-t border-stone-800 text-xs text-stone-400">
-              Mots-parasites détectés : <span className="font-mono text-brand-500">{feedback.filler_words_detected ?? 0}</span>
+            <div className="mt-4 pt-4 border-t border-white/10 text-xs text-stone-400">
+              Mots-parasites détectés : <span className="font-mono text-gold-400">{feedback.filler_words_detected ?? 0}</span>
             </div>
           </Card>
+
+          {newBadges.length > 0 && (
+            <Card className="mt-4 p-6 bg-gradient-to-br from-gold-50 to-brand-50 border-gold-300">
+              <p className="small-caps text-gold-700 mb-3">Nouveaux badges débloqués 🎉</p>
+              <div className="flex flex-wrap gap-3">
+                {newBadges.map((b) => (
+                  <div key={b.id} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-white border border-gold-300">
+                    <span className="text-2xl">{b.icon}</span>
+                    <div>
+                      <p className="font-semibold text-sm text-ink-900">{b.name}</p>
+                      <p className="text-xs text-stone-500">{b.desc}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
           <div className="mt-8 flex flex-col sm:flex-row gap-3">
             <Button onClick={retry} variant="outline" className="border-stone-300" data-testid="exo-retry">
               <RotateCcw className="w-4 h-4 mr-2" /> Refaire l'exercice

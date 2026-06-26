@@ -5,7 +5,7 @@ exercises with AI feedback (Claude Sonnet 4.5), grandeur-nature tests, payments
 (mocked mobile money), user dashboard, and admin management.
 """
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, UploadFile, File, Form, Header, Query, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -17,11 +17,18 @@ import random
 import uuid
 import json
 import re
+import tempfile
 from pathlib import Path
 from pydantic import BaseModel, Field, ConfigDict
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
 import jwt
+
+from storage import init_storage, put_object, get_object, APP_NAME
+from gamification import (
+    LEVELS, BADGES, level_from_xp, xp_from_score,
+    evaluate_badges, compute_streak, encouragement_message,
+)
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / ".env")
@@ -276,6 +283,168 @@ def compute_profile(answers: List[Dict]) -> Dict:
 @api.get("/diagnostic/questions")
 async def diagnostic_questions():
     return {"questions": DIAGNOSTIC_QUESTIONS}
+
+
+# ---------- Recordings upload (Object Storage) ----------
+@api.post("/recordings/upload")
+async def upload_recording(
+    file: UploadFile = File(...),
+    context: str = Form("exercise"),  # "exercise" | "diagnostic_stage1" | etc.
+    user=Depends(get_current_user),
+):
+    """Upload a recording (audio or video). Returns storage_path that can be referenced later."""
+    raw = await file.read()
+    if len(raw) > 50 * 1024 * 1024:
+        raise HTTPException(413, "Fichier trop volumineux (max 50 Mo)")
+    ext = (file.filename or "rec.webm").rsplit(".", 1)[-1].lower()
+    if ext not in ("webm", "mp4", "mp3", "ogg", "wav", "m4a"):
+        ext = "webm"
+    rec_id = new_id()
+    path = f"{APP_NAME}/recordings/{user['id']}/{rec_id}.{ext}"
+    result = put_object(path, raw, file.content_type or "video/webm")
+    if not result:
+        raise HTTPException(503, "Stockage indisponible")
+    doc = {
+        "id": rec_id,
+        "user_id": user["id"],
+        "storage_path": result["path"],
+        "content_type": file.content_type or "video/webm",
+        "size_bytes": result.get("size", len(raw)),
+        "context": context,
+        "is_deleted": False,
+        "created_at": iso(now_utc()),
+    }
+    await db.recordings.insert_one(doc.copy())
+    return {"id": rec_id, "storage_path": result["path"], "size_bytes": result.get("size", len(raw))}
+
+
+@api.get("/recordings/{rec_id}")
+async def get_recording(rec_id: str, auth: Optional[str] = Query(None), user=Depends(get_current_user)):
+    rec = await db.recordings.find_one({"id": rec_id, "is_deleted": False}, {"_id": 0})
+    if not rec:
+        raise HTTPException(404, "Enregistrement introuvable")
+    # Authorize: owner or admin
+    if rec["user_id"] != user["id"] and user.get("role") != "admin":
+        raise HTTPException(403, "Accès refusé")
+    fetched = get_object(rec["storage_path"])
+    if not fetched:
+        raise HTTPException(503, "Stockage indisponible")
+    data, ct = fetched
+    return Response(content=data, media_type=rec.get("content_type") or ct)
+
+
+# ---------- Video analysis (Gemini 3 Flash multimodal) ----------
+async def analyze_video_with_gemini(file_path: str, transcript: str, context: str) -> Dict:
+    """Send a short video to Gemini multimodal for posture/regard/gestures analysis."""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, FileContentWithMimeType
+    sys_msg = (
+        "Tu es Jana, experte coach IA en prise de parole. À partir d'une courte vidéo (30-90s) "
+        "d'un utilisateur en exercice, tu évalues sa COMMUNICATION NON VERBALE : posture, regard "
+        "(contact caméra), gestuelle, présence générale, expressivité du visage. "
+        "Réponds STRICTEMENT en JSON : "
+        "{\"non_verbal\": {\"posture\": int 0-20, \"regard\": int 0-20, \"gestuelle\": int 0-20, "
+        "\"presence\": int 0-20, \"expressivite\": int 0-20}, "
+        "\"observations\": [\"...\", \"...\", \"...\"], "
+        "\"recommendations\": [\"...\", \"...\"], "
+        "\"summary\": \"1 phrase de synthèse non verbale\"}. "
+        "Sois bienveillante mais lucide. Pas de texte hors JSON."
+    )
+    user_text = (
+        f"CONTEXTE : {context}\n"
+        f"TRANSCRIPTION (pour info uniquement, concentre-toi sur le NON VERBAL) :\n{transcript[:400]}\n\n"
+        "Analyse la vidéo et donne un retour précis sur la communication non verbale."
+    )
+    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"vid-{new_id()}", system_message=sys_msg).with_model("gemini", "gemini-3-flash")
+    res = await chat.send_message(UserMessage(
+        text=user_text,
+        file_contents=[FileContentWithMimeType(file_path=file_path, mime_type="video/webm")],
+    ))
+    text = res.content if hasattr(res, "content") else str(res)
+    return parse_ai_json(text)
+
+
+@api.post("/recordings/{rec_id}/analyze-video")
+async def analyze_video(rec_id: str, payload: Dict[str, Any], user=Depends(get_current_user)):
+    rec = await db.recordings.find_one({"id": rec_id, "is_deleted": False, "user_id": user["id"]}, {"_id": 0})
+    if not rec:
+        raise HTTPException(404, "Enregistrement introuvable")
+    fetched = get_object(rec["storage_path"])
+    if not fetched:
+        raise HTTPException(503, "Stockage indisponible")
+    data, _ = fetched
+    with tempfile.NamedTemporaryFile(suffix=".webm", delete=False) as tmp:
+        tmp.write(data); tmp_path = tmp.name
+    try:
+        analysis = await asyncio.wait_for(
+            analyze_video_with_gemini(tmp_path, payload.get("transcript", ""), payload.get("context", "exercise")),
+            timeout=90,
+        )
+    except Exception as e:
+        log.warning(f"Video analysis failed: {e}")
+        analysis = {
+            "non_verbal": {"posture": 12, "regard": 11, "gestuelle": 10, "presence": 11, "expressivite": 11},
+            "observations": ["Analyse vidéo indisponible — réessayez plus tard."],
+            "recommendations": ["Travaillez votre posture et votre regard caméra à chaque exercice."],
+            "summary": "Analyse non verbale en mode dégradé.",
+        }
+    finally:
+        try: os.unlink(tmp_path)
+        except: pass
+    await db.recordings.update_one({"id": rec_id}, {"$set": {"video_analysis": analysis}})
+    return analysis
+
+
+# ---------- Gamification ----------
+@api.get("/gamification/me")
+async def gamification_me(user=Depends(get_current_user)):
+    submissions = await db.exercise_submissions.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    test_sessions = await db.test_sessions.find({"user_id": user["id"], "status": "completed"}, {"_id": 0}).to_list(100)
+    submission_dates = [s["created_at"] for s in submissions]
+    streak = compute_streak(submission_dates)
+    total_xp = user.get("xp", 0)
+    stats = {
+        "submissions": submissions,
+        "diagnostic_done": user.get("diagnostic_done", False),
+        "test_completed": len(test_sessions) > 0,
+        "streak": streak,
+    }
+    current_badges = user.get("badges", [])
+    new_badges = evaluate_badges(stats, current_badges)
+    if new_badges:
+        await db.users.update_one({"id": user["id"]}, {"$addToSet": {"badges": {"$each": new_badges}}})
+        current_badges = current_badges + new_badges
+    level_info = level_from_xp(total_xp)
+    all_badges = [{**b, "earned": b["id"] in current_badges} for b in BADGES]
+    return {
+        "xp": total_xp,
+        "level": level_info,
+        "all_levels": LEVELS,
+        "badges": all_badges,
+        "new_badges": new_badges,
+        "streak": streak,
+        "exercises_done": len(submissions),
+        "tests_done": len(test_sessions),
+        "encouragement": encouragement_message(
+            submissions[0].get("score", 0) if submissions else 0,
+            streak,
+        ),
+    }
+
+
+async def award_xp(user_id: str, amount: int, reason: str) -> Dict:
+    """Add XP. Returns {old_level, new_level, level_up: bool, new_xp}."""
+    u = await db.users.find_one({"id": user_id}, {"_id": 0})
+    if not u: return {"level_up": False}
+    old_xp = u.get("xp", 0)
+    old_level = level_from_xp(old_xp)["current"]["level"]
+    new_xp = old_xp + amount
+    new_level = level_from_xp(new_xp)["current"]["level"]
+    await db.users.update_one(
+        {"id": user_id},
+        {"$set": {"xp": new_xp},
+         "$push": {"xp_history": {"$each": [{"amount": amount, "reason": reason, "at": iso(now_utc())}], "$slice": -50}}},
+    )
+    return {"old_level": old_level, "new_level": new_level, "level_up": new_level > old_level, "new_xp": new_xp}
 
 
 # ---------- Diagnostic V2 (3-stage with dominant + secondary profiles) ----------
@@ -686,7 +855,30 @@ async def submit_exercise(exercise_id: str, payload: ExerciseSubmit, user=Depend
     }
     await db.exercise_submissions.insert_one(sub.copy())
     sub.pop("_id", None)
-    return {"submission": sub, "feedback": feedback}
+    # Award XP & evaluate badges
+    xp_gained = xp_from_score(score)
+    xp_result = await award_xp(user["id"], xp_gained, f"exercise_day_{exo['day']}")
+    # Evaluate badges
+    submissions = await db.exercise_submissions.find({"user_id": user["id"]}, {"_id": 0}).to_list(500)
+    test_sessions = await db.test_sessions.find({"user_id": user["id"], "status": "completed"}, {"_id": 0}).to_list(100)
+    streak = compute_streak([s["created_at"] for s in submissions])
+    current_badges = user.get("badges", [])
+    new_badges = evaluate_badges(
+        {"submissions": submissions, "diagnostic_done": user.get("diagnostic_done", False),
+         "test_completed": len(test_sessions) > 0, "streak": streak},
+        current_badges,
+    )
+    if new_badges:
+        await db.users.update_one({"id": user["id"]}, {"$addToSet": {"badges": {"$each": new_badges}}})
+    return {
+        "submission": sub,
+        "feedback": feedback,
+        "xp_gained": xp_gained,
+        "level_up": xp_result.get("level_up", False),
+        "new_xp": xp_result.get("new_xp", 0),
+        "new_badges": [b for b in BADGES if b["id"] in new_badges],
+        "streak": streak,
+    }
 
 
 # ---------- Tests Grandeur Nature ----------
@@ -1307,6 +1499,7 @@ async def seed_data():
 
 @app.on_event("startup")
 async def on_startup():
+    init_storage()  # eager init for object storage
     await seed_data()
 
 
