@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700;9..144,800&family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 
 @tailwind base;
 @tailwind components;
@@ -6,71 +6,72 @@
 
 body {
     margin: 0;
-    font-family: 'IBM Plex Sans', system-ui, sans-serif;
+    font-family: 'Inter Tight', system-ui, sans-serif;
     background: #FAFAF9;
-    color: #0C0A09;
+    color: #0B0612;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
 }
 
 h1, h2, h3, h4, h5, h6, .font-heading {
-    font-family: 'Outfit', sans-serif;
-    letter-spacing: -0.02em;
+    font-family: 'Fraunces', serif;
+    letter-spacing: -0.025em;
+    font-variation-settings: "opsz" 144;
 }
 
 ::selection {
-    background: #C2410C;
-    color: #FFFFFF;
+    background: #D4AF37;
+    color: #0B0612;
 }
 
 @layer base {
     :root {
         --background: 60 9% 98%;
-        --foreground: 20 14% 4%;
+        --foreground: 263 70% 5%;
         --card: 0 0% 100%;
-        --card-foreground: 20 14% 4%;
+        --card-foreground: 263 70% 5%;
         --popover: 0 0% 100%;
-        --popover-foreground: 20 14% 4%;
-        --primary: 19 91% 40%;
+        --popover-foreground: 263 70% 5%;
+        --primary: 263 70% 50%;
         --primary-foreground: 60 9% 98%;
-        --secondary: 30 5% 95%;
-        --secondary-foreground: 20 14% 4%;
-        --muted: 60 5% 96%;
-        --muted-foreground: 25 5% 35%;
-        --accent: 38 92% 50%;
-        --accent-foreground: 20 14% 4%;
+        --secondary: 270 20% 96%;
+        --secondary-foreground: 263 70% 5%;
+        --muted: 270 15% 96%;
+        --muted-foreground: 263 10% 40%;
+        --accent: 43 65% 52%;
+        --accent-foreground: 263 70% 5%;
         --destructive: 0 84% 60%;
         --destructive-foreground: 60 9% 98%;
-        --border: 20 6% 90%;
-        --input: 20 6% 90%;
-        --ring: 19 91% 40%;
-        --radius: 0.5rem;
-        --chart-1: 19 91% 40%;
-        --chart-2: 158 84% 17%;
-        --chart-3: 38 92% 50%;
-        --chart-4: 197 71% 32%;
-        --chart-5: 0 0% 9%;
+        --border: 270 15% 90%;
+        --input: 270 15% 90%;
+        --ring: 263 70% 50%;
+        --radius: 0.75rem;
+        --chart-1: 263 70% 50%;
+        --chart-2: 43 65% 52%;
+        --chart-3: 280 60% 40%;
+        --chart-4: 38 92% 50%;
+        --chart-5: 263 30% 30%;
     }
     .dark {
-        --background: 24 10% 6%;
+        --background: 263 50% 4%;
         --foreground: 60 9% 98%;
-        --card: 24 10% 9%;
+        --card: 263 40% 8%;
         --card-foreground: 60 9% 98%;
-        --popover: 24 10% 9%;
+        --popover: 263 40% 8%;
         --popover-foreground: 60 9% 98%;
-        --primary: 19 91% 50%;
-        --primary-foreground: 24 10% 6%;
-        --secondary: 24 6% 14%;
+        --primary: 263 70% 60%;
+        --primary-foreground: 263 70% 5%;
+        --secondary: 263 30% 14%;
         --secondary-foreground: 60 9% 98%;
-        --muted: 24 6% 14%;
-        --muted-foreground: 24 6% 60%;
-        --accent: 38 92% 50%;
-        --accent-foreground: 24 10% 6%;
+        --muted: 263 30% 14%;
+        --muted-foreground: 263 15% 65%;
+        --accent: 43 65% 52%;
+        --accent-foreground: 263 70% 5%;
         --destructive: 0 84% 60%;
         --destructive-foreground: 60 9% 98%;
-        --border: 24 6% 18%;
-        --input: 24 6% 18%;
-        --ring: 19 91% 50%;
+        --border: 263 30% 18%;
+        --input: 263 30% 18%;
+        --ring: 263 70% 60%;
     }
 }
 
@@ -92,11 +93,42 @@ h1, h2, h3, h4, h5, h6, .font-heading {
         background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='0.9'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
     }
     .small-caps {
-        font-size: 0.75rem;
+        font-size: 0.7rem;
         font-weight: 600;
-        letter-spacing: 0.2em;
+        letter-spacing: 0.22em;
         text-transform: uppercase;
-        color: #57534E;
+        color: #7C3AED;
+    }
+    .text-shimmer-gold {
+        background: linear-gradient(90deg, #92400E 0%, #FBBF24 25%, #FEF3C7 50%, #FBBF24 75%, #92400E 100%);
+        background-size: 200% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        animation: shimmer 4s linear infinite;
+    }
+    .glass {
+        backdrop-filter: blur(20px) saturate(150%);
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .glass-light {
+        backdrop-filter: blur(20px) saturate(180%);
+        background: rgba(255, 255, 255, 0.7);
+        border: 1px solid rgba(255, 255, 255, 0.5);
+    }
+    .premium-border {
+        position: relative;
+        background-clip: padding-box;
+    }
+    .premium-border::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        margin: -1px;
+        border-radius: inherit;
+        background: linear-gradient(135deg, #D4AF37, #7C3AED);
     }
 }
 

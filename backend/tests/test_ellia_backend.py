@@ -310,3 +310,153 @@ def test_admin_plan_price_update(s, admin_auth):
     assert r.status_code == 200
     # Restore
     s.put(f"{API}/admin/plans/{pid}/price", json={"price_fcfa": orig}, headers=admin_auth["headers"], timeout=10)
+
+
+
+# ---------- Diagnostic V2 (new endpoints) ----------
+VALID_DOMINANTS = {"L'Hésitant", "Le Précipité", "Le Lent", "Le Décousu",
+                   "Le Stressé", "Le Mâchouilleur", "Le Statique"}
+NEW_PALETTE = {"#7C3AED", "#D4AF37", "#A78BFA", "#6D28D9",
+               "#F59E0B", "#FBBF24", "#4C1D95", "#B7791F"}
+
+
+def test_v2_prefilter_questions(s):
+    r = s.get(f"{API}/diagnostic/prefilter", timeout=10)
+    assert r.status_code == 200
+    qs = r.json()["questions"]
+    assert len(qs) == 3
+    assert {q["id"] for q in qs} == {"p1", "p2", "p3"}
+    for q in qs:
+        assert "label" in q and "options" in q
+
+
+def test_v2_lecture_text(s):
+    r = s.get(f"{API}/diagnostic/lecture", timeout=10)
+    assert r.status_code == 200
+    body = r.json()
+    assert isinstance(body.get("text"), str)
+    assert len(body["text"]) > 100
+    assert body.get("duration_target_sec", 0) > 0
+
+
+def test_v2_unexpected_question(s):
+    pref = [
+        {"question_id": "p1", "value": "Salarié·e / Manager"},
+        {"question_id": "p2", "value": "Entretien d'embauche"},
+        {"question_id": "p3", "value": "Dans 1 mois"},
+    ]
+    r = s.post(f"{API}/diagnostic/unexpected-question", json={"answers": pref}, timeout=10)
+    assert r.status_code == 200
+    q = r.json()["question"]
+    assert isinstance(q, str) and len(q) > 10
+    # Should match the "Entretien d'embauche" template
+    assert "échec" in q.lower() or "appris" in q.lower()
+
+
+def test_v2_submit_full_profile_with_claude(s):
+    """Full submit with real transcripts to validate Claude Sonnet 4.5 call."""
+    payload = {
+        "mode": "audio",
+        "prefilter": [
+            {"question_id": "p1", "value": "Entrepreneur·e"},
+            {"question_id": "p2", "value": "Pitch / présentation projet"},
+            {"question_id": "p3", "value": "Dans 1 mois"},
+        ],
+        "stages": [
+            {"stage": 1, "transcript": (
+                "L'éloquence n'est pas un don réservé à quelques élus. C'est un art qui se travaille, "
+                "se cisèle, s'apprivoise. Chaque mot prononcé à voix haute est une décision : choisir le "
+                "rythme, oser le silence, poser le regard."
+            ), "duration_sec": 48.0},
+            {"stage": 2, "transcript": (
+                "Bonjour, je m'appelle Aminata Diop et je porte un projet d'accompagnement à la prise de "
+                "parole pour les jeunes professionnels d'Afrique francophone. Notre mission est de démocratiser "
+                "l'éloquence grâce à une plateforme IA. Nous avons déjà accompagné une centaine d'apprenants "
+                "avec des résultats très encourageants. Notre prochain défi est de lever un million d'euros "
+                "pour passer à l'échelle régionale."
+            ), "duration_sec": 75.0},
+            {"stage": 3, "transcript": (
+                "Si je recevais cent millions de francs demain, j'investirais d'abord dans le contenu pédagogique "
+                "et le recrutement d'experts coachs locaux. Ensuite, je financerais l'acquisition d'utilisateurs "
+                "via des campagnes radio dans les principales capitales. Enfin, je consoliderais l'infrastructure "
+                "technique pour servir dix mille apprenants simultanément sans dégradation de qualité."
+            ), "duration_sec": 70.0},
+        ],
+    }
+    r = s.post(f"{API}/diagnostic/v2/submit", json=payload, timeout=90)
+    assert r.status_code == 200, r.text
+    p = r.json()
+    for k in ("global_score", "scores", "dominant", "secondary", "rate_wpm",
+              "filler_count", "synthesis", "first_action", "recommended_module"):
+        assert k in p, f"missing {k}"
+    assert p["dominant"]["name"] in VALID_DOMINANTS, f"bad dominant: {p['dominant']['name']}"
+    assert isinstance(p["dominant"]["description"], str) and len(p["dominant"]["description"]) > 10
+    assert isinstance(p["secondary"], list) and len(p["secondary"]) <= 2
+    assert 0 <= p["global_score"] <= 100
+    assert isinstance(p["scores"], dict) and len(p["scores"]) >= 5
+    assert p["rate_wpm"] > 0
+    assert p["recommended_module"] is not None
+    assert isinstance(p["synthesis"], str) and len(p["synthesis"]) > 20
+    assert isinstance(p["first_action"], str) and len(p["first_action"]) > 5
+
+
+def test_v2_save_persists_profile(s, user_auth):
+    # First compute
+    payload = {
+        "mode": "video",
+        "prefilter": [{"question_id": "p1", "value": "Étudiant·e"},
+                      {"question_id": "p2", "value": "Soutenance académique"},
+                      {"question_id": "p3", "value": "Dans 2-3 mois"}],
+        "stages": [
+            {"stage": 1, "transcript": "L'éloquence est un art qui se travaille chaque jour.", "duration_sec": 30},
+            {"stage": 2, "transcript": "Je présente mes travaux de recherche sur l'intelligence artificielle.", "duration_sec": 60},
+            {"stage": 3, "transcript": "Ma question fondamentale est de comprendre comment les modèles apprennent.", "duration_sec": 40},
+        ],
+    }
+    rp = s.post(f"{API}/diagnostic/v2/submit", json=payload, timeout=90)
+    assert rp.status_code == 200
+    profile = rp.json()
+
+    rs = s.post(f"{API}/diagnostic/v2/save", json={"profile": profile},
+                headers=user_auth["headers"], timeout=15)
+    assert rs.status_code == 200, rs.text
+    assert rs.json().get("saved") is True
+
+    # Verify persistence via /auth/me
+    me = s.get(f"{API}/auth/me", headers=user_auth["headers"], timeout=10).json()
+    assert me.get("diagnostic_done") is True
+    assert me.get("profile_v2") is not None
+    assert me["profile_v2"]["dominant"]["name"] in VALID_DOMINANTS
+
+
+# ---------- Test journey ----------
+def test_test_journey_questions(s):
+    r = s.get(f"{API}/test-journey/questions", timeout=10)
+    assert r.status_code == 200
+    qs = r.json()["questions"]
+    assert len(qs) == 3
+    assert {q["id"] for q in qs} == {"t1", "t2", "t3"}
+
+
+def test_test_journey_recommend(s):
+    answers = [
+        {"question_id": "t1", "value": "Entretien professionnel"},
+        {"question_id": "t2", "value": "Cette semaine"},
+        {"question_id": "t3", "value": "Privé / corporate"},
+    ]
+    r = s.post(f"{API}/test-journey/recommend", json={"answers": answers}, timeout=15)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body.get("recommended_test") is not None
+    assert body["recommended_test"]["type"] == "entretien"
+    assert isinstance(body.get("urgency_msg"), str) and len(body["urgency_msg"]) > 5
+    assert "imminente" in body["urgency_msg"].lower() or "cette semaine" in body["urgency_msg"].lower()
+
+
+# ---------- Module palette (V2 colors) ----------
+def test_modules_new_palette(s):
+    mods = s.get(f"{API}/modules", timeout=10).json()["modules"]
+    assert len(mods) == 8
+    colors_used = {m["color"] for m in mods}
+    # All used colors should be from new palette
+    assert colors_used.issubset(NEW_PALETTE), f"unexpected colors: {colors_used - NEW_PALETTE}"

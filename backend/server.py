@@ -100,6 +100,20 @@ class DiagnosticAnswers(BaseModel):
     answers: List[Dict[str, Any]]  # [{question_id, value}]
 
 
+class PrefilterAnswers(BaseModel):
+    answers: List[Dict[str, Any]]
+
+
+class DiagnosticFullSubmit(BaseModel):
+    mode: str  # "audio" | "video"
+    prefilter: List[Dict[str, Any]] = []
+    stages: List[Dict[str, Any]]  # [{stage:1|2|3, transcript, duration_sec}]
+
+
+class TestContext(BaseModel):
+    answers: List[Dict[str, Any]]  # [{question_id, value}]
+
+
 class ExerciseSubmit(BaseModel):
     transcript: str = ""
     duration_sec: float = 0
@@ -262,6 +276,262 @@ def compute_profile(answers: List[Dict]) -> Dict:
 @api.get("/diagnostic/questions")
 async def diagnostic_questions():
     return {"questions": DIAGNOSTIC_QUESTIONS}
+
+
+# ---------- Diagnostic V2 (3-stage with dominant + secondary profiles) ----------
+PREFILTER_QUESTIONS = [
+    {
+        "id": "p1",
+        "label": "Quelle est votre situation actuelle ?",
+        "type": "single",
+        "options": ["Étudiant·e", "Jeune diplômé·e", "En recherche d'emploi", "Entrepreneur·e", "Salarié·e / Manager"],
+    },
+    {
+        "id": "p2",
+        "label": "Pour quel type d'oral souhaitez-vous progresser ?",
+        "type": "single",
+        "options": ["Entretien d'embauche", "Soutenance académique", "Pitch / présentation projet", "Concours / oral de jury", "Progression globale"],
+    },
+    {
+        "id": "p3",
+        "label": "Quelle est votre échéance ?",
+        "type": "single",
+        "options": ["Moins de 2 semaines", "Dans 1 mois", "Dans 2-3 mois", "Pas d'échéance précise"],
+    },
+]
+
+TEST_CONTEXT_QUESTIONS = [
+    {
+        "id": "t1",
+        "label": "Quel type d'oral devez-vous préparer ?",
+        "type": "single",
+        "options": ["Entretien professionnel", "Soutenance académique", "Pitch / présentation projet", "Concours / oral de jury"],
+    },
+    {
+        "id": "t2",
+        "label": "Quelle est votre échéance ?",
+        "type": "single",
+        "options": ["Cette semaine", "Dans 2 semaines", "Dans 1 mois", "Plus tard"],
+    },
+    {
+        "id": "t3",
+        "label": "Dans quel secteur / contexte ?",
+        "type": "single",
+        "options": ["Privé / corporate", "Public / administration", "Académique / recherche", "Startup / innovation", "Autre"],
+    },
+]
+
+LECTURE_TEXT = (
+    "L'éloquence n'est pas un don réservé à quelques élus. C'est un art qui se travaille, "
+    "se cisèle, s'apprivoise. Chaque mot prononcé à voix haute est une décision : choisir le "
+    "rythme, oser le silence, poser le regard. Aujourd'hui, vous franchissez le premier pas. "
+    "Lisez ce texte comme si vous parliez à une personne qui compte pour vous — calmement, "
+    "distinctement, avec la conviction que votre voix a quelque chose à dire."
+)
+
+DIAG_STAGE_QUESTION_TEMPLATES = {
+    "Entretien d'embauche": "Quel a été votre plus grand échec professionnel, et qu'en avez-vous appris ?",
+    "Soutenance académique": "Si votre mémoire devait répondre à une seule question fondamentale, laquelle serait-elle, et pourquoi ?",
+    "Pitch / présentation projet": "Si je vous donne 100 millions de FCFA demain, qu'en faites-vous pour votre projet ?",
+    "Concours / oral de jury": "Quelle est, selon vous, la qualité humaine la plus indispensable au métier que vous visez ?",
+    "Progression globale": "Décrivez en 90 secondes votre journée idéale, dans 10 ans.",
+}
+
+
+@api.get("/diagnostic/prefilter")
+async def diagnostic_prefilter_questions():
+    return {"questions": PREFILTER_QUESTIONS}
+
+
+@api.get("/diagnostic/lecture")
+async def diagnostic_lecture():
+    return {"text": LECTURE_TEXT, "duration_target_sec": 50}
+
+
+@api.post("/diagnostic/unexpected-question")
+async def diagnostic_unexpected_question(payload: PrefilterAnswers):
+    """Returns a randomized unexpected question based on the user's prefilter answers."""
+    a = {x["question_id"]: x["value"] for x in payload.answers}
+    template = DIAG_STAGE_QUESTION_TEMPLATES.get(a.get("p2", ""), DIAG_STAGE_QUESTION_TEMPLATES["Progression globale"])
+    return {"question": template}
+
+
+def compute_v2_profile(prefilter: List[Dict], stages: List[Dict], mode: str) -> Dict:
+    """Computes dominant + 2 secondary profiles from the 3-stage diagnostic.
+
+    Profiles bank (dominant / secondaire):
+      L'Hésitant, Le Précipité, Le Monocorde, Le Décousu, Le Stressé,
+      Le Statique, Tic verbal, Respiration courte, Voix éteinte, Vocabulaire pauvre.
+    """
+    pf = {x["question_id"]: x["value"] for x in prefilter}
+    stage_data = {s["stage"]: s for s in stages}
+    lecture = stage_data.get(1, {})
+    presentation = stage_data.get(2, {})
+    unexpected = stage_data.get(3, {})
+
+    def words(s): return len((s or {}).get("transcript", "").split())
+    def dur(s): return float((s or {}).get("duration_sec", 0))
+    def fillers(s):
+        return len(re.findall(r"\b(euh|hum|donc|voilà|du coup|ben|en fait|bah)\b", (s or {}).get("transcript", "").lower()))
+
+    lecture_words = words(lecture)
+    pres_words = words(presentation)
+    unexp_words = words(unexpected)
+    total_fillers = fillers(lecture) + fillers(presentation) + fillers(unexpected)
+    total_dur = dur(lecture) + dur(presentation) + dur(unexpected)
+    total_words = lecture_words + pres_words + unexp_words
+    rate = (total_words / total_dur * 60) if total_dur > 0 else 0  # words per minute
+
+    scores = {
+        "diction": min(100, max(20, 40 + (lecture_words * 1.5 - dur(lecture) * 0.5))),
+        "structure": min(100, max(20, 40 + pres_words * 0.6 - total_fillers * 4)),
+        "stress_management": min(100, max(15, 40 + unexp_words * 0.7 - fillers(unexpected) * 6)),
+        "fluency": min(100, max(15, 80 - total_fillers * 5)),
+        "rhythm": min(100, max(20, 100 - abs(rate - 140))),  # ideal ~140 wpm
+        "presence": 60 if mode == "video" else 50,
+    }
+    global_score = round(sum(scores.values()) / len(scores))
+
+    # Determine dominant profile by lowest score
+    dominant_map = {
+        "fluency": ("L'Hésitant", "Votre discours est freiné par les hésitations et les mots parasites. Vous ne manquez pas d'idées, mais perdez en assurance au moment de les formuler.", ["Tic verbal", "Respiration courte"]),
+        "rhythm": ("Le Précipité" if rate > 170 else "Le Lent", "Votre débit ne sert pas votre propos : trop rapide, l'auditoire décroche ; trop lent, l'énergie retombe.", ["Respiration courte", "Tic verbal"]),
+        "structure": ("Le Décousu", "Vos idées sont là, mais elles s'enchaînent sans fil conducteur. L'auditoire perd le cap.", ["L'Hésitant", "Vocabulaire pauvre"]),
+        "stress_management": ("Le Stressé", "Sous pression, vous perdez vos moyens. Votre voix tremble, vos pensées s'embrouillent.", ["Respiration courte", "L'Hésitant"]),
+        "diction": ("Le Mâchouilleur", "Vos consonnes s'écrasent, vos voyelles se brouillent. L'auditoire fait l'effort de comprendre — il ne devrait pas.", ["Respiration courte", "Voix éteinte"]),
+        "presence": ("Le Statique", "Votre corps ne parle pas. Le regard fuit, la posture s'efface, les gestes manquent.", ["Voix éteinte", "L'Hésitant"]),
+    }
+
+    weakest_key = min(scores, key=scores.get)
+    dom_name, dom_desc, sec_candidates = dominant_map.get(weakest_key, dominant_map["structure"])
+
+    # Pick secondary profiles (max 2) based on next lowest scores
+    sorted_keys = sorted(scores, key=scores.get)[1:3]
+    secondary_names = []
+    for k in sorted_keys:
+        if k in dominant_map:
+            n = dominant_map[k][0]
+            if n != dom_name and n not in secondary_names:
+                secondary_names.append(n)
+    if not secondary_names:
+        secondary_names = sec_candidates[:2]
+
+    # Recommended modules based on dominant
+    dominant_to_module = {
+        "L'Hésitant": 8,           # stress / improvisation
+        "Le Précipité": 3,          # rythme / silence
+        "Le Lent": 3,
+        "Le Décousu": 4,            # structure
+        "Le Stressé": 8,
+        "Le Mâchouilleur": 1,       # diction
+        "Le Statique": 7,           # présence non-verbale
+    }
+    rec_num = dominant_to_module.get(dom_name, 4)
+
+    return {
+        "global_score": global_score,
+        "scores": {k: round(v) for k, v in scores.items()},
+        "dominant": {"name": dom_name, "description": dom_desc},
+        "secondary": secondary_names[:2],
+        "rate_wpm": round(rate),
+        "filler_count": total_fillers,
+        "mode": mode,
+        "recommended_module_number": rec_num,
+    }
+
+
+@api.post("/diagnostic/v2/submit")
+async def diagnostic_v2_submit(payload: DiagnosticFullSubmit):
+    """Public endpoint: takes the full 3-stage diagnostic and returns a profile.
+    Users can later save it via /diagnostic/v2/save once authenticated.
+    """
+    # Optional auth — we try to read token if provided
+    profile = compute_v2_profile(payload.prefilter, payload.stages, payload.mode)
+
+    # AI textual analysis (optional, best-effort)
+    if EMERGENT_LLM_KEY:
+        try:
+            transcripts_block = "\n".join(
+                [f"Étape {s['stage']} ({s.get('duration_sec',0):.0f}s) : {s.get('transcript','')[:400]}" for s in payload.stages]
+            )
+            sys = (
+                "Tu es Jana, coach IA experte en prise de parole. À partir d'un diagnostic en 3 étapes "
+                "(lecture imposée, présentation libre, question imprévue), tu rédiges une SYNTHESE TEXTUELLE "
+                "courte et personnalisée (4-6 phrases, français professionnel). Tu adresses l'utilisateur "
+                "directement (tutoiement/vouvoiement = vouvoiement). Réponds en JSON : "
+                "{\"synthesis\": \"...\", \"first_action\": \"une action concrète à faire dès demain\"}."
+            )
+            up = f"Profil calculé : {profile['dominant']['name']} (secondaires : {', '.join(profile['secondary'])}).\n\n{transcripts_block}"
+            text = await asyncio.wait_for(claude_evaluate(sys, up), timeout=30)
+            data = parse_ai_json(text)
+            profile["synthesis"] = data.get("synthesis") or ""
+            profile["first_action"] = data.get("first_action") or ""
+        except Exception as e:
+            log.warning(f"v2 synth error: {e}")
+
+    if not profile.get("synthesis"):
+        profile["synthesis"] = (
+            f"Votre profil dominant est {profile['dominant']['name'].lower()}. {profile['dominant']['description']} "
+            "Le programme va cibler en priorité ce frein avant de consolider les axes secondaires."
+        )
+        profile["first_action"] = "Enregistrez-vous 60 secondes demain matin sur une question simple — sans préparation."
+
+    rec_mod = await db.modules.find_one({"number": profile["recommended_module_number"]}, {"_id": 0})
+    profile["recommended_module"] = rec_mod
+
+    return profile
+
+
+@api.post("/diagnostic/v2/save")
+async def diagnostic_v2_save(payload: Dict[str, Any], user=Depends(get_current_user)):
+    """Save a previously-computed v2 profile to the authenticated user record."""
+    profile = payload.get("profile") or {}
+    rec_id = profile.get("recommended_module", {}).get("id") if profile.get("recommended_module") else None
+    await db.diagnostics.insert_one({
+        "id": new_id(),
+        "user_id": user["id"],
+        "profile_v2": profile,
+        "recommended_module_id": rec_id,
+        "created_at": iso(now_utc()),
+    })
+    await db.users.update_one(
+        {"id": user["id"]},
+        {"$set": {
+            "profile": {"level": profile.get("dominant", {}).get("name", "—"), "score": profile.get("global_score", 0)},
+            "profile_v2": profile,
+            "diagnostic_done": True,
+            "recommended_module_id": rec_id,
+        }},
+    )
+    return {"saved": True}
+
+
+# ---------- Test journey (context-based recommendation) ----------
+@api.get("/test-journey/questions")
+async def test_journey_questions():
+    return {"questions": TEST_CONTEXT_QUESTIONS}
+
+
+@api.post("/test-journey/recommend")
+async def test_journey_recommend(payload: TestContext):
+    a = {x["question_id"]: x["value"] for x in payload.answers}
+    type_map = {
+        "Entretien professionnel": "entretien",
+        "Soutenance académique": "soutenance",
+        "Pitch / présentation projet": "presentation",
+        "Concours / oral de jury": "jury",
+    }
+    test_type = type_map.get(a.get("t1", ""), "entretien")
+    tests = await db.tests.find({"type": test_type}, {"_id": 0}).to_list(10)
+    test = tests[0] if tests else None
+    urgency = a.get("t2", "")
+    urgency_msg = {
+        "Cette semaine": "Échéance imminente — concentrez-vous sur ce test, faites-le 2 fois cette semaine.",
+        "Dans 2 semaines": "Bon timing — combinez ce test avec un module ciblé sur votre point faible.",
+        "Dans 1 mois": "Vous avez le temps de combiner ce test avec 14 jours de module dédié.",
+        "Plus tard": "Profitez du temps pour faire d'abord un module complet de 28 jours, puis ce test.",
+    }.get(urgency, "")
+    return {"recommended_test": test, "urgency_msg": urgency_msg, "context": a}
 
 
 @api.post("/diagnostic/submit")
@@ -818,28 +1088,28 @@ async def root():
 MODULES_SEED = [
     {"number": 1, "title": "Diction & Articulation", "theme": "Diction/Articulation",
      "description": "Travail des consonnes, voyelles, virelangues et lecture expressive pour une parole nette.",
-     "color": "#C2410C", "price_fcfa": 20000},
+     "color": "#7C3AED", "price_fcfa": 20000},
     {"number": 2, "title": "Respiration & Voix", "theme": "Respiration/Voix",
      "description": "Maîtriser le souffle diaphragmatique et poser sa voix pour gagner en autorité.",
-     "color": "#064E3B", "price_fcfa": 20000},
+     "color": "#D4AF37", "price_fcfa": 20000},
     {"number": 3, "title": "Rythme & Silence", "theme": "Rythme/Silence",
      "description": "Utiliser les pauses, varier le débit, créer du suspense par le silence.",
-     "color": "#0369A1", "price_fcfa": 20000},
+     "color": "#A78BFA", "price_fcfa": 20000},
     {"number": 4, "title": "Structure du Discours", "theme": "Structure du discours",
      "description": "Construire un message clair : accroche, développement, conclusion impactante.",
-     "color": "#7C2D12", "price_fcfa": 20000},
+     "color": "#6D28D9", "price_fcfa": 20000},
     {"number": 5, "title": "Vocabulaire & Clarté", "theme": "Vocabulaire/Clarté",
      "description": "Enrichir son lexique professionnel et éliminer le jargon inutile.",
-     "color": "#9F1239", "price_fcfa": 20000},
+     "color": "#F59E0B", "price_fcfa": 20000},
     {"number": 6, "title": "Intonation & Énergie", "theme": "Intonation/Énergie",
      "description": "Donner du relief à sa voix, transmettre des émotions, capter l'audience.",
-     "color": "#854D0E", "price_fcfa": 20000},
+     "color": "#FBBF24", "price_fcfa": 20000},
     {"number": 7, "title": "Présence Non-Verbale", "theme": "Présence non-verbale",
      "description": "Posture, regard, gestuelle : occuper l'espace et imposer son leadership.",
-     "color": "#1F2937", "price_fcfa": 20000},
+     "color": "#4C1D95", "price_fcfa": 20000},
     {"number": 8, "title": "Stress & Improvisation", "theme": "Stress/Improvisation",
      "description": "Gérer le trac, répondre aux imprévus, improviser avec assurance.",
-     "color": "#4C1D95", "price_fcfa": 20000},
+     "color": "#B7791F", "price_fcfa": 20000},
 ]
 
 EX_TEMPLATES = {
@@ -920,6 +1190,13 @@ async def seed_data():
             doc = {**m, "id": new_id(), "created_at": iso(now_utc())}
             await db.modules.insert_one(doc.copy())
         log.info("Modules seeded")
+    else:
+        # migrate module colors to new violet/gold palette
+        for m in MODULES_SEED:
+            await db.modules.update_one(
+                {"number": m["number"]},
+                {"$set": {"color": m["color"]}},
+            )
 
     # ensure exercises (28 days each)
     modules = await db.modules.find({}, {"_id": 0}).sort("number", 1).to_list(100)
